@@ -1859,6 +1859,149 @@ function delRow(idx){
   recalc();
 }
 
+/* ---------------- TERMS -> CHARGES ----------------
+   Choosing a Terms (Incoterm) value brings in the charge lines PAS normally bills under it and
+   takes out the ones that belong to the other party. Only the 11 standard Incoterms have rules;
+   any other value (Door to Door, Collect, Other ...) leaves the lines exactly as they are.
+   Lines that already carry a rate are never removed without asking. */
+const TERM_GROUPS = ['pickup','origin_clear','freight','surcharge','dest','customs','transport','docs'];
+const TERM_GROUP_RE = {
+  surcharge:    /fuel|surcharge|\bssc\b|\bscf\b/i,
+  origin_clear: /origin.*(clear|custom)|export clear/i,
+  pickup:       /ex-?work|\bexw\b|pick-?\s?up/i,
+  freight:      /freight/i,
+  dest:         /airline do|\bdo (charges|fee)|shipping line|cfs|terminal handling|handling/i,
+  customs:      /clearance/i,
+  transport:    /transport|cartage|trucking/i,
+  docs:         /documentation|manifest|\bbl (fee|charges)|paperwork/i
+};
+const TERM_LINES = {
+  air: {
+    pickup:       {desc:'Pickup / Exwork Charges',   icon:'doc',    foreign:true,  unitType:'Unit'},
+    origin_clear: {desc:'Origin Customs Clearance',  icon:'secure', foreign:true,  unitType:'Unit'},
+    freight:      {desc:'Air Freight',               icon:'plane',  foreign:true,  unitType:"KG's"},
+    surcharge:    {desc:'Fuel / Security Surcharge', icon:'plane',  foreign:true,  unitType:"KG's"},
+    dest:         {desc:'Airline DO Charges',        icon:'doc',    foreign:false, unitType:'Unit'},
+    customs:      {desc:'Customs Clearance',         icon:'secure', foreign:false, unitType:'Unit'},
+    transport:    {desc:'Transportation Charges',    icon:'truck',  foreign:false, unitType:'Unit'},
+    docs:         {desc:'Documentation Charges',     icon:'doc',    foreign:false, unitType:'Unit'}
+  },
+  sea_fcl: {
+    pickup:       {desc:'Exwork Charges',                   icon:'doc',       foreign:true,  unitType:'Unit'},
+    origin_clear: {desc:'Origin Customs Clearance',         icon:'secure',    foreign:true,  unitType:'Unit'},
+    freight:      {desc:'Ocean Freight',                    icon:'ship',      foreign:true,  unitType:'Container'},
+    dest:         {desc:'Shipping Line Charges (Approx)',   icon:'container', foreign:false, unitType:'Unit'},
+    customs:      {desc:'Customs Clearance',                icon:'secure',    foreign:false, unitType:'Unit'},
+    transport:    {desc:'Transportation Charges',           icon:'truck',     foreign:false, unitType:'Unit'},
+    docs:         {desc:'Manifest Charges',                 icon:'doc',       foreign:false, unitType:'Unit'}
+  },
+  sea_lcl: {
+    pickup:       {desc:'Exwork Charges',                   icon:'doc',       foreign:true,  unitType:'Unit'},
+    origin_clear: {desc:'Origin Customs Clearance',         icon:'secure',    foreign:true,  unitType:'Unit'},
+    freight:      {desc:'Ocean Freight (CBM Rate)',         icon:'container', foreign:true,  unitType:'CBM'},
+    dest:         {desc:'CFS Charges',                      icon:'container', foreign:false, unitType:'Unit'},
+    customs:      {desc:'Customs Clearance',                icon:'secure',    foreign:false, unitType:'Unit'},
+    transport:    {desc:'Transportation Charges',           icon:'truck',     foreign:false, unitType:'Unit'},
+    docs:         {desc:'Documentation Charges',            icon:'doc',       foreign:false, unitType:'Unit'}
+  }
+};
+/* which lines belong to PAS under each Term (import = buyer's side in India, export = shipper's side) */
+const TERM_RULES = {
+  import: {
+    'EXW': ['pickup','origin_clear','freight','surcharge','dest','customs','transport','docs'],
+    'FCA': ['freight','surcharge','dest','customs','transport','docs'],
+    'FAS': ['freight','surcharge','dest','customs','transport','docs'],
+    'FOB': ['freight','surcharge','dest','customs','transport','docs'],
+    'CFR': ['dest','customs','transport','docs'],
+    'CIF': ['dest','customs','transport','docs'],
+    'CPT': ['dest','customs','transport','docs'],
+    'CIP': ['dest','customs','transport','docs'],
+    'DAP': ['dest','customs','docs'],
+    'DPU': ['dest','customs','docs'],
+    'DDP': []
+  },
+  export: {
+    'EXW': [],
+    'FCA': ['transport','customs','docs'],
+    'FAS': ['transport','customs','docs'],
+    'FOB': ['transport','customs','docs'],
+    'CFR': ['transport','customs','freight','surcharge','docs'],
+    'CIF': ['transport','customs','freight','surcharge','docs'],
+    'CPT': ['transport','customs','freight','surcharge','docs'],
+    'CIP': ['transport','customs','freight','surcharge','docs'],
+    'DAP': ['transport','customs','freight','surcharge','docs'],
+    'DPU': ['transport','customs','freight','surcharge','docs'],
+    'DDP': ['transport','customs','freight','surcharge','docs']
+  }
+};
+function termGroupOf(row, mode){
+  if(row.termGroup && TERM_LINES[mode] && TERM_LINES[mode][row.termGroup]) return row.termGroup;
+  const d = String(row.desc || '');
+  if(!d.trim()) return null;
+  const order = ['surcharge','origin_clear','pickup','freight','dest','customs','transport','docs'];
+  for(let i = 0; i < order.length; i++){
+    const g = order[i];
+    if(TERM_LINES[mode][g] && TERM_GROUP_RE[g].test(d)) return g;
+  }
+  return null;
+}
+function applyTermsCharges(){
+  const mode = currentMode;
+  if(!TERM_LINES[mode]) return;                       // Courier and Domestic have no Terms rules
+  const data = store[mode];
+  const dir = data.direction || 'import';
+  const term = String(data.fields.incoterm || '').trim().toUpperCase();
+  const want = (TERM_RULES[dir] || {})[term];
+  if(!want) return;                                   // not one of the 11 standard Incoterms
+  const lines = TERM_LINES[mode];
+  const wanted = new Set(want.filter(g => lines[g]));
+  const groupOf = new Map(data.rows.map(r => [r, termGroupOf(r, mode)]));
+  const hasRate = (r) => (parseFloat(r.rate) || 0) > 0;
+  const isBlank = (r) => !String(r.desc || '').trim() && !hasRate(r);
+  const missing = TERM_GROUPS.filter(g => wanted.has(g) && !data.rows.some(r => groupOf.get(r) === g));
+  const outside = data.rows.filter(r => groupOf.get(r) && !wanted.has(groupOf.get(r)));
+  const dropNow = outside.filter(r => !hasRate(r));   // nothing typed yet, safe to take out
+  const askAbout = outside.filter(hasRate);           // already priced, the person decides
+
+  let rows = data.rows.filter(r => !dropNow.includes(r) && !(missing.length && isBlank(r)));
+  const added = [];
+  missing.forEach(g => {
+    const t = lines[g];
+    const row = {desc:t.desc, icon:t.icon, cur: t.foreign ? (data.fields.currency || 'USD') : 'INR',
+                 rate:0, qty:1, unitType:t.unitType, roe:1, termGroup:g};
+    if(t.unitType !== 'Unit'){
+      const same = rows.find(q => q.unitType === t.unitType && (parseFloat(q.qty) || 0) > 0);
+      if(same) row.qty = same.qty;
+    }
+    syncRowRoeOnCurrencyChange(row);
+    const at = TERM_GROUPS.indexOf(g);
+    let pos = rows.findIndex(q => { const qg = termGroupOf(q, mode); return qg && TERM_GROUPS.indexOf(qg) > at; });
+    if(pos < 0) pos = rows.length;
+    rows.splice(pos, 0, row);
+    added.push(t.desc);
+  });
+  if(!rows.length) rows.push({desc:'', icon:'doc', cur: data.fields.currency || 'INR', rate:0, qty:1, unitType:'Unit', roe:1});
+  data.rows = rows;
+  renderRows();
+  recalc();
+  saveDraftDebounced();
+
+  const removed = dropNow.map(r => r.desc).filter(Boolean);
+  const bits = [];
+  if(added.length) bits.push('Added ' + added.join(', '));
+  if(removed.length) bits.push('Removed ' + removed.join(', '));
+  pasToast('Terms ' + term + ': ' + (bits.length ? bits.join('. ') + '.' : 'the charge lines already match.'));
+
+  if(askAbout.length){
+    showConfirm(term + ' does not normally include: ' + askAbout.map(r => r.desc).join(', ') +
+      '. These lines already have a rate, so they were kept. Remove them from this quotation?', ()=>{
+      data.rows = data.rows.filter(r => !askAbout.includes(r));
+      if(!data.rows.length) data.rows.push({desc:'', icon:'doc', cur: data.fields.currency || 'INR', rate:0, qty:1, unitType:'Unit', roe:1});
+      renderRows(); recalc(); saveDraftDebounced();
+    });
+  }
+}
+
 /* ---------------- TERMS ---------------- */
 
 /* ---- automatic validity date: "VALID UNTIL <quote date + 7 days>" ---- */
@@ -2986,9 +3129,11 @@ function commitCombo(value){
   const scope = field.dataset.scope || 'row';
   const fieldName = field.dataset.field;
   let refreshAllRows = false;
+  let termsChanged = false;
   if(scope==='field'){
     store[currentMode].fields[fieldName] = value;
     if(fieldName==='currency' || fieldName==='currency2'){ syncAllRowRoe(); refreshAllRows = true; }
+    if(fieldName==='incoterm') termsChanged = true;
   } else {
     const idx = +field.dataset.idx;
     const row = store[currentMode].rows[idx];
@@ -3018,6 +3163,7 @@ function commitCombo(value){
   if(refreshAllRows) renderRows();
   recalc();
   closeCombo();
+  if(termsChanged) applyTermsCharges();
   if(scope==='field'){
     focusNextField(field);
   } else {
